@@ -7,8 +7,9 @@ VPN Gate SSTP 节点检测流水线 (精简版)
   2. 只保留带 TCP 入口的 SSTP 节点
   3. 去重
   4. 并发调用检测 Worker
-  5. 获取并合并优选域名与优选 API (Cloudflare 入口)
-  6. 生成 public/data.json + public/index.html + public/nodes.txt
+  5. 按握手延迟排序并剔除慢尾 (同延迟桶优先 JP/KR)
+  6. 获取并合并优选域名与优选 API (Cloudflare 入口)
+  7. 生成 public/data.json + public/index.html + public/nodes.txt
 """
 
 import base64
@@ -96,6 +97,17 @@ EDGE_HOSTS = [
 OPTIMAL_API = os.environ.get("OPTIMAL_API", "https://cf.090227.xyz/ct?ips=6&port=443")
 
 NODES_URL = os.environ.get("NODES_URL", "https://zhutianbao1904.github.io/cf-vpn/nodes.txt")
+
+# 延迟优化: latency_ms 是检测 Worker 在 Cloudflare 边缘完成 SSTP 握手的耗时,
+# 不是用户侧 RTT, 但能反映节点响应快慢。发布前按它排序并剔除慢尾:
+# 保留 <= LATENCY_CAP_MS 的节点; 若不足 LATENCY_MIN_KEEP 个, 改为保留最快
+# LATENCY_FALLBACK_KEEP 个, 避免池子被剔得太小。排序时把延迟按
+# LATENCY_BUCKET_MS 分桶, 同桶(延迟接近)内优先离用户近的 JP/KR, 同延迟时住宅优先。
+LATENCY_CAP_MS = int(os.environ.get("LATENCY_CAP_MS", "4000"))
+LATENCY_MIN_KEEP = int(os.environ.get("LATENCY_MIN_KEEP", "15"))
+LATENCY_FALLBACK_KEEP = int(os.environ.get("LATENCY_FALLBACK_KEEP", "20"))
+LATENCY_BUCKET_MS = max(1, int(os.environ.get("LATENCY_BUCKET_MS", "500")))
+NEAR_COUNTRY_CODES = {"JP", "KR"}
 
 # ---------------------------------------------------------------------------
 # 日志
@@ -380,8 +392,48 @@ def check_all(nodes, session):
 # ---------------------------------------------------------------------------
 # 生成数据
 # ---------------------------------------------------------------------------
+def _latency_value(node):
+    try:
+        value = float(node.get("latency_ms"))
+    except (TypeError, ValueError):
+        return None
+    return value if value >= 0 else None
+
+def _latency_sort_key(node):
+    latency = _latency_value(node)
+    bucket = int(latency // LATENCY_BUCKET_MS) if latency is not None else 10 ** 9
+    near = 0 if str(node.get("country_code") or "").upper() in NEAR_COUNTRY_CODES else 1
+    residential = 0 if node.get("residential") == "residential" else 1
+    return (
+        bucket,
+        near,
+        latency if latency is not None else float("inf"),
+        residential,
+        node.get("host") or "",
+    )
+
+def optimize_available(available):
+    """按握手延迟排序并剔除慢尾, 返回 (发布池, 剔除数)。"""
+    ordered = sorted(available, key=_latency_sort_key)
+    capped = [
+        n for n in ordered
+        if _latency_value(n) is not None and _latency_value(n) <= LATENCY_CAP_MS
+    ]
+    if len(capped) >= LATENCY_MIN_KEEP:
+        kept = capped
+    else:
+        kept = ordered[:LATENCY_FALLBACK_KEEP]
+    return kept, len(ordered) - len(kept)
+
 def build_outputs(results, raw_count, sstp_count, source):
-    available = [r for r in results if r.get("success")]
+    checked_ok = [r for r in results if r.get("success")]
+    available, trimmed_slow = optimize_available(checked_ok)
+    log(
+        "RESULT",
+        f"延迟优化: 检测成功 {len(checked_ok)} -> 发布 {len(available)} "
+        f"(剔除慢尾 {trimmed_slow}; 上限 {LATENCY_CAP_MS}ms, "
+        f"不足 {LATENCY_MIN_KEEP} 个时保留最快 {LATENCY_FALLBACK_KEEP} 个)",
+    )
     countries = {}
     for n in available:
         c = n["country"] or "未知"
@@ -392,7 +444,9 @@ def build_outputs(results, raw_count, sstp_count, source):
         "sstp_nodes": sstp_count,
         "checked": len(results),
         "success": len(available),
-        "failed": len(results) - len(available),
+        "failed": sum(1 for r in results if not r.get("success")),
+        "trimmed_slow": trimmed_slow,
+        "latency_cap_ms": LATENCY_CAP_MS,
         "countries": len(countries),
         "residential_est": sum(1 for n in available if n["residential"] == "residential"),
         "datacenter_est": sum(1 for n in available if n["residential"] == "datacenter"),
@@ -402,7 +456,7 @@ def build_outputs(results, raw_count, sstp_count, source):
         grp["count"] = len(grp["nodes"])
         grp["residential"] = sum(1 for n in grp["nodes"] if n["residential"] == "residential")
         grp["datacenter"] = sum(1 for n in grp["nodes"] if n["residential"] == "datacenter")
-        grp["nodes"].sort(key=lambda n: (n.get("latency_ms") is None, n.get("latency_ms") or 0, n["host"]))
+        grp["nodes"].sort(key=_latency_sort_key)
         by_country[name] = grp
 
     data = {
@@ -418,26 +472,28 @@ def build_outputs(results, raw_count, sstp_count, source):
 def build_nodes_text(data, edge_hosts):
     """
     生成纯节点行版本 (无注释): 每行 = 入口地址#名字$sstp://...
+    行序即延迟优化后的发布序 (快 -> 慢, 同桶优先 JP/KR); 名字编号仍按
+    国家 + 住宅/机房分别计数, 行格式与优化前完全一致。
     """
-    countries = data["countries"]
     edge = edge_hosts
+    nodes = data.get("available")
+    if nodes is None:
+        nodes = [
+            n
+            for grp in (data.get("countries") or {}).values()
+            for n in grp.get("nodes", [])
+        ]
+        nodes = sorted(nodes, key=_latency_sort_key)
     lines = []
-    idx = 0
-    ordered = sorted(countries.items(), key=lambda kv: (-int(kv[1].get("count") or 0), str(kv[1].get("code") or kv[0])))
-    for cname, grp in ordered:
-        code = str(grp.get("code") or "?").upper()
-        zh = COUNTRY_ZH.get(code) or (code if code and code != "?" else cname)
-        nodes = sorted(grp["nodes"], key=lambda n: (0 if n.get("residential") == "residential" else 1, n.get("latency_ms") is None, n.get("latency_ms") or 0, n.get("host") or ""))
-        res_nodes = [n for n in nodes if n.get("residential") == "residential"]
-        dc_nodes = [n for n in nodes if n.get("residential") != "residential"]
-        for i, n in enumerate(res_nodes, 1):
-            entry = edge[idx % len(edge)]
-            idx += 1
-            lines.append(f"{entry}#{zh}-住宅-{i:02d}$sstp://vpn:vpn@{n['host']}:{n['port']}")
-        for i, n in enumerate(dc_nodes, 1):
-            entry = edge[idx % len(edge)]
-            idx += 1
-            lines.append(f"{entry}#{zh}-机房-{i:02d}$sstp://vpn:vpn@{n['host']}:{n['port']}")
+    counters = {}
+    for idx, n in enumerate(nodes):
+        code = str(n.get("country_code") or "?").upper()
+        zh = COUNTRY_ZH.get(code) or (code if code and code != "?" else (n.get("country") or "未知"))
+        kind = "住宅" if n.get("residential") == "residential" else "机房"
+        key = (zh, kind)
+        counters[key] = counters.get(key, 0) + 1
+        entry = edge[idx % len(edge)]
+        lines.append(f"{entry}#{zh}-{kind}-{counters[key]:02d}$sstp://vpn:vpn@{n['host']}:{n['port']}")
     return "\n".join(lines) + "\n"
 
 def write_outputs(data, edge_hosts):
@@ -505,7 +561,7 @@ def main():
         die("Worker 全部请求异常, 检测服务不可用 — 本次运行判定失败 (不生成空结果)")
 
     data = build_outputs(results, raw_count, sstp_count, source)
-    log("RESULT", f"可用节点: {len(success)}")
+    log("RESULT", f"可用节点 (延迟优化后发布): {data['stats']['success']} / 检测成功 {len(success)}")
     log("RESULT", f"国家数量: {data['stats']['countries']}")
 
     # 动态拉取 API 并与静态优选域名混合
