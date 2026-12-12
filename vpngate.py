@@ -103,7 +103,7 @@ NODES_URL = os.environ.get("NODES_URL", "https://zhutianbao1904.github.io/cf-vpn
 # 保留 <= LATENCY_CAP_MS 的节点; 若不足 LATENCY_MIN_KEEP 个, 改为保留最快
 # LATENCY_FALLBACK_KEEP 个, 避免池子被剔得太小。排序时把延迟按
 # LATENCY_BUCKET_MS 分桶, 同桶(延迟接近)内优先离用户近的 JP/KR, 同延迟时住宅优先。
-LATENCY_CAP_MS = int(os.environ.get("LATENCY_CAP_MS", "4000"))
+LATENCY_CAP_MS = int(os.environ.get("LATENCY_CAP_MS", "3500"))
 LATENCY_MIN_KEEP = int(os.environ.get("LATENCY_MIN_KEEP", "15"))
 LATENCY_FALLBACK_KEEP = int(os.environ.get("LATENCY_FALLBACK_KEEP", "20"))
 LATENCY_BUCKET_MS = max(1, int(os.environ.get("LATENCY_BUCKET_MS", "500")))
